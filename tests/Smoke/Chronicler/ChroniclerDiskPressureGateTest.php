@@ -174,7 +174,9 @@ final class ChroniclerDiskPressureGateTest extends Phase7TestCase
         $missingDir = $this->makeTempArtifactDir() . DIRECTORY_SEPARATOR . 'nested' . DIRECTORY_SEPARATOR . 'deep';
         self::assertDirectoryDoesNotExist($missingDir);
 
-        $reading = (new DiskPressureGate($missingDir, 0.10, 4096))->sample();
+        // The ratio gate is off, because this test is about the probe and a real
+        // 10% threshold would fail it on a host whose drive is under 10% free.
+        $reading = (new DiskPressureGate($missingDir, 0.0, 4096))->sample();
 
         self::assertSame($missingDir, $reading->partition);
         // With the probe enabled the gate creates the directory, so
