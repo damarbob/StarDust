@@ -36,6 +36,12 @@ use StarDust\Support\TableNames;
  * property that `--dry-run` and the daily advisory sweep depend on. One
  * aggregate query per call, grouped by page, covering the whole pool;
  * neither caller needs it per model.
+ *
+ * **Indexedness is worked out in PHP, from one data-dictionary read.** The
+ * SQL form of the predicate runs a dictionary lookup per free row, which is
+ * what made the Watcher's capacity query take most of a tick at a thousand
+ * pages; see {@see IndexedSlotPredicate}. The free rows are read first and
+ * the dictionary second, in that order on purpose.
  */
 final class IndexedFreeCapacityReader
 {
@@ -51,17 +57,24 @@ final class IndexedFreeCapacityReader
     public function load(): array
     {
         $stmt = $this->pdo->query(
-            'SELECT sa.page_id, sa.slot_type, COUNT(*) AS free_slots'
+            'SELECT sa.page_id, sa.slot_type, p.table_name, sa.slot_column'
             . ' FROM ' . $this->tables->slotAssignments . ' sa'
             . ' JOIN ' . $this->tables->pages . ' p ON p.id = sa.page_id'
             . " WHERE sa.status = 'free'"
-            . '   AND ' . IndexedSlotPredicate::existsSql('sa', 'p')
-            . ' GROUP BY sa.page_id, sa.slot_type'
         );
+        $free = $stmt === false ? [] : $stmt->fetchAll(PDO::FETCH_NUM);
+
+        // After the registry read, never before it.
+        $indexed = IndexedSlotPredicate::indexedSlotsByPage($this->pdo, $this->tables);
 
         $capacity = [];
-        foreach ($stmt === false ? [] : $stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $capacity[(int) $row['page_id']][(string) $row['slot_type']] = (int) $row['free_slots'];
+        foreach ($free as [$pageId, $slotType, $pageTable, $slotColumn]) {
+            if (! IndexedSlotPredicate::isIndexed($indexed, (string) $pageTable, (string) $slotColumn)) {
+                continue;
+            }
+            $page   = (int) $pageId;
+            $family = (string) $slotType;
+            $capacity[$page][$family] = ($capacity[$page][$family] ?? 0) + 1;
         }
 
         return $capacity;

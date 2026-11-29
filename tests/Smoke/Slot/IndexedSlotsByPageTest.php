@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace StarDust\Tests\Smoke\Slot;
 
 use PDO;
+use StarDust\Slot\IndexedFreeCapacityReader;
 use StarDust\Slot\IndexedSlotPredicate;
 use StarDust\Support\TableNames;
 use StarDust\Tests\Smoke\Support\StatementRecordingPdo;
@@ -74,6 +75,38 @@ final class IndexedSlotsByPageTest extends WritePathTestCase
         self::assertArrayHasKey('i_int_01', $map["entry_slots_page_{$page}"]);
         self::assertSame(['sd_entry_slots_page_1'], array_keys($prefixed), 'Only pages with this installation\'s prefix are read.');
         self::assertTrue(IndexedSlotPredicate::isIndexed($prefixed, 'sd_entry_slots_page_1', 'i_int_01'));
+    }
+
+    /**
+     * The free-capacity reader used to count with the SQL form. Its answer
+     * over every page shape, with some slots taken, must not have moved.
+     */
+    public function testTheFreeCapacityReaderMatchesTheSqlFormItReplaced(): void
+    {
+        $this->provisionLegacyPage();
+        $prefix = $this->provisionPrefixPage(['i_str_01', 'i_int_01']);
+        $key = $this->provisionPage(['i_str_01', 'i_str_02', 'i_dt_01']);
+        $this->pdo->exec(
+            "UPDATE stardust_slot_assignments SET status = 'tombstoned'"
+            . " WHERE page_id = {$key} AND slot_column = 'i_str_02'"
+        );
+
+        $oracle = $this->pdo->query(
+            'SELECT sa.page_id, sa.slot_type, COUNT(*) AS free_slots'
+            . ' FROM stardust_slot_assignments sa JOIN stardust_pages p ON p.id = sa.page_id'
+            . " WHERE sa.status = 'free' AND " . IndexedSlotPredicate::existsSql('sa', 'p')
+            . ' GROUP BY sa.page_id, sa.slot_type'
+        );
+        self::assertNotFalse($oracle);
+        $expected = [];
+        foreach ($oracle->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $expected[(int) $row['page_id']][(string) $row['slot_type']] = (int) $row['free_slots'];
+        }
+
+        $actual = (new IndexedFreeCapacityReader($this->pdo))->load();
+
+        self::assertEquals($expected, $actual);
+        self::assertEquals([$prefix => ['str' => 1, 'int' => 1], $key => ['str' => 1, 'dt' => 1]], $actual);
     }
 
     public function testAnUnknownPageIsNotIndexed(): void
