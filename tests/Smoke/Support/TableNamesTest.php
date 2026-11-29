@@ -83,6 +83,16 @@ final class TableNamesTest extends TestCase
         self::assertFalse($prefixed->isPageTable('sd_entry_slots_page_1; DROP TABLE x'));
     }
 
+    public function testThePageNamePrefixIsWhatEveryPageTableStartsWith(): void
+    {
+        self::assertSame('entry_slots_page_', (new TableNames())->pageNamePrefix());
+        self::assertSame('sd_entry_slots_page_', (new TableNames('sd_'))->pageNamePrefix());
+
+        foreach ([new TableNames(), new TableNames('sd_')] as $names) {
+            self::assertStringStartsWith($names->pageNamePrefix(), $names->page(7));
+        }
+    }
+
     /** @return array<string, array{string}> */
     public static function rejectedPrefixes(): array
     {
