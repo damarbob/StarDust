@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace StarDust\Slot;
 
+use PDO;
+use StarDust\Support\LikePattern;
 use StarDust\Support\StringKeyLayout;
+use StarDust\Support\TableNames;
 
 /**
  * The single definition of "this slot column is indexed".
@@ -34,12 +37,24 @@ use StarDust\Support\StringKeyLayout;
  * It is also what an older release still gets wrong, so a rolling upgrade
  * finishes before the first key page is built.
  *
- * Reading `information_schema` per row is the cost of the registry not
+ * Reading `information_schema` is the cost of the registry not
  * persisting the emitted index set: `PageProvisioner` logs
  * `filterable_slots` but stores it nowhere. A future schema change
  * (`stardust_slot_assignments.is_indexed`, written at inventory-insert
  * time) would let both consumers drop the data-dictionary dependency;
  * this class is the seam that keeps that a one-file migration.
+ *
+ * **Two forms of the same question.** {@see self::existsSql()} asks it
+ * about the rows one statement touches, which suits the reserver: it
+ * filters a handful of candidates. It is the wrong shape for a consumer
+ * that needs every slot row, because MySQL runs the correlated subquery
+ * once per row, and each run is a data-dictionary lookup. Measured at
+ * 1,076 pages and 20,444 slot rows, the Watcher's capacity query spent
+ * about 8.3 s in it, which was the whole tick.
+ * {@see self::indexedSlotsByPage()} reads the dictionary once and
+ * {@see self::isIndexed()} answers per row in PHP, which took 158 ms on
+ * the same database. `IndexedSlotPredicateTest` runs both forms against
+ * one set of pages and fails if they disagree.
  */
 final class IndexedSlotPredicate
 {
@@ -69,5 +84,59 @@ final class IndexedSlotPredicate
             . "     AND s.TABLE_NAME = {$pageAlias}.table_name"
             . "     AND s.COLUMN_NAME IN ({$slot}, {$key})"
             . ' )';
+    }
+
+    /**
+     * Every column that takes part in an index on one of this
+     * installation's page tables, in one data-dictionary read.
+     *
+     * Pass the result to {@see self::isIndexed()}. **Read the registry
+     * first and this second.** A page table is created before its
+     * inventory rows are inserted and never dropped, so a slot row seen
+     * in the registry always has its table in a dictionary read taken
+     * afterwards. The other order can miss a page provisioned in
+     * between, and the slots of that page would count as unindexed.
+     *
+     * Names are lower-cased, which matches the case-insensitive
+     * comparison {@see self::existsSql()} gets from the dictionary's
+     * collation. An engine-built page uses lowercase throughout.
+     *
+     * @return array<string, array<string, true>> page table name ⇒ indexed column name ⇒ true
+     */
+    public static function indexedSlotsByPage(PDO $pdo, TableNames $tables): array
+    {
+        $stmt = $pdo->prepare(
+            'SELECT DISTINCT s.TABLE_NAME, s.COLUMN_NAME'
+            . ' FROM information_schema.STATISTICS s'
+            . ' WHERE s.TABLE_SCHEMA = DATABASE()'
+            . "   AND s.TABLE_NAME LIKE ? ESCAPE '\\\\'"
+            . '   AND s.COLUMN_NAME IS NOT NULL'
+        );
+        $stmt->execute([LikePattern::escapedPrefix($tables->pageNamePrefix())]);
+
+        $byPage = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$table, $column]) {
+            $byPage[strtolower((string) $table)][strtolower((string) $column)] = true;
+        }
+
+        return $byPage;
+    }
+
+    /**
+     * The row-level answer to the question {@see self::existsSql()} asks
+     * in SQL, from a map built by {@see self::indexedSlotsByPage()}: the
+     * slot column or its key column is in some index on the page.
+     *
+     * @param array<string, array<string, true>> $byPage
+     */
+    public static function isIndexed(array $byPage, string $pageTable, string $slotColumn): bool
+    {
+        $columns = $byPage[strtolower($pageTable)] ?? null;
+        if ($columns === null) {
+            return false;
+        }
+        $slot = strtolower($slotColumn);
+
+        return isset($columns[$slot]) || isset($columns[$slot . StringKeyLayout::KEY_SUFFIX]);
     }
 }

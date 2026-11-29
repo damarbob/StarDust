@@ -54,6 +54,23 @@ final class IndexedSlotPredicateTest extends TestCase
         );
     }
 
+    /**
+     * `existsSql()` runs a data-dictionary lookup for every row the statement
+     * touches. That suits the reserver, which filters a few candidates, and
+     * not a consumer that needs every slot row: the capacity reporter spent
+     * about 8 s of a tick in it at roughly a thousand pages. It reads the
+     * dictionary once through `indexedSlotsByPage()` instead.
+     */
+    public function testTheCapacityReporterDoesNotUseThePerRowSqlForm(): void
+    {
+        self::assertStringNotContainsString(
+            'existsSql(',
+            (string) file_get_contents(self::SRC . 'Watcher/CapacityReporter.php'),
+            'CapacityReporter must read the indexed columns once with indexedSlotsByPage(),'
+            . ' not run existsSql() for every slot row.',
+        );
+    }
+
     public function testExistsSqlInterpolatesTheGivenAliases(): void
     {
         $sql = IndexedSlotPredicate::existsSql('sa', 'pg');

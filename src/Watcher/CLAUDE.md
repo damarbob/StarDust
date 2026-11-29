@@ -8,7 +8,7 @@ Phase 5 singleton page provisioner (ADR 0008). Process-level singleton enforceme
 
 `Watcher` implements `Tickable`. Each `tick()`:
 
-1. Asks `CapacityReporter` for the capacity snapshot and `PendingDemandReader` for the fields waiting on a slot.
+1. Asks `CapacityReporter` for the capacity snapshot and `PendingDemandReader` for the fields waiting on a slot. The reporter sends three statements however many pages exist and works out which columns are indexed in PHP, from one data-dictionary read. It used to ask MySQL per slot row, which cost about 8 s of every tick at a thousand pages; **do not put `IndexedSlotPredicate::existsSql()` back in its query** (`src/Slot/CLAUDE.md`).
 2. Hands both to `ProvisioningPlanner::plan()`.
 3. Emits `poll_started` carrying `free_ratio`, `threshold`, `total_slots`, `free_slots`, `pages_inspected` (the `COUNT(DISTINCT page_id)` that satisfies blueprint AC Watcher#6's "pages inspected" clause), plus `usable_free_slots`, `usable_total_slots`, `usable_free_ratio`, `pending_demand`, `pending_waiters`, `starved_families`.
 4. If the plan says provision, calls `PageProvisioner::provision($plan->indexedColumns)` under `AdvisoryLock`.
