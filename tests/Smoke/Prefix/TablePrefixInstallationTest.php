@@ -410,6 +410,11 @@ final class TablePrefixInstallationTest extends TestCase
             pidFileDir: $this->workDir . DIRECTORY_SEPARATOR . 'pid',
             reconcilerCapacityWaitMillis: 0,
             tablePrefix: $prefix,
+            // The Chronicler refuses to start an export when the artifact drive is
+            // under 10% free, which would make this class depend on the host's disk.
+            // Other Chronicler tests switch the gate off for the same reason.
+            chroniclerLowDiskThresholdPct: 0.0,
+            chroniclerDiskProbeBytes: 0,
         ));
 
         if (!isset(self::$bootstrapped[$prefix])) {
