@@ -145,6 +145,18 @@ final class TableNames
     }
 
     /**
+     * What every page table name of this installation starts with,
+     * `entry_slots_page_` under no prefix. For a `LIKE` that narrows a
+     * data-dictionary read to the page tables, escaped with
+     * {@see LikePattern::escapedPrefix()} because the name holds
+     * underscores.
+     */
+    public function pageNamePrefix(): string
+    {
+        return $this->prefix . self::PAGE_BASE;
+    }
+
+    /**
      * Whether `$tableName` has the shape of this installation's page
      * table. Callers that are about to put a table name into DDL check it
      * first, since a name is interpolated rather than bound.
