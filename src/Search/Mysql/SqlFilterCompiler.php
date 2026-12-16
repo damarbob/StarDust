@@ -259,6 +259,9 @@ final class SqlFilterCompiler
      * now holds another field (ADR 0009). Its placeholder comes first, so its
      * binding does too.
      *
+     * The plan's hint, if any, goes right after `SELECT`, where MySQL reads a
+     * hint for the subquery's own query block.
+     *
      * The caller runs pre-flight first, exactly as for {@see self::compile()}.
      */
     public function compileEntryIdSubquery(
@@ -266,6 +269,7 @@ final class SqlFilterCompiler
         int $tenantId,
         int $modelId,
         SnapshotEntry $snapshot,
+        SubqueryPlan $plan = SubqueryPlan::Optimizer,
     ): SqlFragment {
         /** @var list<mixed> $filterBindings */
         $filterBindings = [];
@@ -294,7 +298,7 @@ final class SqlFilterCompiler
             $whereClauses[] = $filterWhere;
         }
 
-        $sql = 'SELECT ' . $this->tables->entryData . '.id FROM ' . $this->tables->entryData
+        $sql = 'SELECT ' . $plan->hint() . $this->tables->entryData . '.id FROM ' . $this->tables->entryData
             . ($joinsSql === '' ? '' : ' ' . $joinsSql)
             . ' WHERE ' . implode(' AND ', $whereClauses);
 

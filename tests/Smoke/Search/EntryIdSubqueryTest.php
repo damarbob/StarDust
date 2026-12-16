@@ -15,7 +15,9 @@ use StarDust\Filter\Ast\NotNode;
 use StarDust\Filter\Ast\OrNode;
 use StarDust\Filter\Operator;
 use StarDust\Search\Mysql\SqlFragment;
+use StarDust\Search\Mysql\SubqueryPlan;
 use StarDust\StarDust;
+use StarDust\Support\ServerEngine;
 use StarDust\Support\TypedBinding;
 use StarDust\Tests\Smoke\ReadPathTestCase;
 
@@ -94,9 +96,35 @@ final class EntryIdSubqueryTest extends ReadPathTestCase
         return LeafNode::local($this->names[$type], $operator, $value);
     }
 
-    private function subquery(?FilterNode $filter, int $tenantId = 1): SqlFragment
+    private function subquery(
+        ?FilterNode $filter,
+        int $tenantId = 1,
+        SubqueryPlan $plan = SubqueryPlan::Optimizer,
+    ): SqlFragment {
+        return $this->stardust->entryIdSubquery($tenantId, $this->modelId, $filter, $plan);
+    }
+
+    /**
+     * The plan of a host page, `ORDER BY host_products.id LIMIT 20`, as
+     * `table => select_type`, in the order EXPLAIN lists the rows.
+     *
+     * @return array<string, string>
+     */
+    private function hostPagePlan(SqlFragment $fragment): array
     {
-        return $this->stardust->entryIdSubquery($tenantId, $this->modelId, $filter);
+        $stmt = $this->pdo->prepare(
+            'EXPLAIN SELECT host_products.sku FROM host_products WHERE host_products.entry_id IN ('
+            . $fragment->sql . ') ORDER BY host_products.id LIMIT 20'
+        );
+        TypedBinding::bind($stmt, $fragment->bindings);
+        $stmt->execute();
+
+        $plan = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $plan[(string) $row['table']] ??= (string) $row['select_type'];
+        }
+
+        return $plan;
     }
 
     public function testAnEqualityMatchesTheSameEntriesASearchDoes(): void
@@ -200,12 +228,61 @@ final class EntryIdSubqueryTest extends ReadPathTestCase
         self::assertSame(['a'], $this->hostSkus($this->subquery($this->leaf('int', Operator::EQ, 5))));
     }
 
-    public function testAModelBeingDeletedMatchesNothing(): void
+    public function testTheHostDrivesPlanMatchesTheSameEntries(): void
+    {
+        $this->product('a', ['int' => 1, 'string' => 'red']);
+        $this->product('b', ['int' => 2, 'string' => 'blue']);
+        $this->product('c', ['int' => 3, 'string' => 'green']);
+
+        $filters = [
+            'join shape' => new AndNode([$this->leaf('int', Operator::GTE, 2), $this->leaf('string', Operator::NEQ, 'red')]),
+            'exists shape' => new OrNode([
+                $this->leaf('int', Operator::EQ, 1),
+                new NotNode($this->leaf('string', Operator::IN, ['red', 'green'])),
+            ]),
+            'no filter' => null,
+        ];
+
+        foreach ($filters as $label => $filter) {
+            $fragment = $this->subquery($filter, plan: SubqueryPlan::HostDrives);
+
+            self::assertStringStartsWith('SELECT /*+ NO_SEMIJOIN() */ entry_data.id FROM', $fragment->sql, $label);
+            self::assertSame($this->hostSkus($this->subquery($filter)), $this->hostSkus($fragment), $label);
+        }
+    }
+
+    public function testTheDefaultPlanCarriesNoHint(): void
+    {
+        self::assertStringStartsWith('SELECT entry_data.id FROM', $this->subquery(null)->sql);
+    }
+
+    public function testTheHostDrivesPlanLeadsWithTheHostTableOnMysql(): void
+    {
+        if ($this->engine !== ServerEngine::MYSQL) {
+            self::markTestSkipped('The hint is MySQL syntax, and MariaDB plans the subquery its own way.');
+        }
+
+        for ($i = 0; $i < 30; $i++) {
+            $this->product('p' . $i, ['int' => $i % 3]);
+        }
+        $filter = $this->leaf('int', Operator::GTE, 1);
+
+        // The default is a semi-join, so entry_data joins the host's own query block.
+        self::assertSame('PRIMARY', $this->hostPagePlan($this->subquery($filter))['entry_data']);
+
+        // With the hint the host table leads and entry_data stays in a subquery.
+        $plan = $this->hostPagePlan($this->subquery($filter, plan: SubqueryPlan::HostDrives));
+        self::assertSame('host_products', array_key_first($plan));
+        self::assertNotSame('PRIMARY', $plan['entry_data'] ?? null);
+    }
+
+    public function testAModelBeingDeletedMatchesNothingWithEitherPlan(): void
     {
         $this->product('a', ['int' => 5]);
         $this->pdo->prepare('UPDATE stardust_models SET deleted_at = UTC_TIMESTAMP() WHERE id = ?')->execute([$this->modelId]);
         $this->pdo->exec('UPDATE stardust_schema_version SET version = version + 1 WHERE id = 1');
 
         self::assertSame([], $this->hostSkus($this->subquery($this->leaf('int', Operator::EQ, 5))));
+        self::assertSame([], $this->hostSkus($this->subquery($this->leaf('int', Operator::EQ, 5), plan: SubqueryPlan::HostDrives)));
     }
 }

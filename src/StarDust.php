@@ -79,6 +79,7 @@ use StarDust\Search\EntrySearchInterface;
 use StarDust\Search\Mysql\MysqlNativeDriver;
 use StarDust\Search\Mysql\SqlFilterCompiler;
 use StarDust\Search\Mysql\SqlFragment;
+use StarDust\Search\Mysql\SubqueryPlan;
 use StarDust\Search\PreFlight\CapabilityChecker;
 use StarDust\Search\PreFlight\FieldRefResolver;
 use StarDust\Search\PreFlight\PreFlightPipeline;
@@ -432,12 +433,21 @@ final class StarDust
      * The subquery always reads the MySQL slot pages, so it is checked against
      * the built-in driver even when {@see Config::$searchDriver} names another.
      *
+     * `$plan` says how MySQL should run the subquery. The default leaves it to
+     * the optimiser, which suits a selective filter. {@see SubqueryPlan::HostDrives}
+     * suits a filter that matches most entries, in a host query with an
+     * indexed order and a `LIMIT`.
+     *
      * @throws \StarDust\Exception\InvalidTenantIdException when `$tenantId` is not a positive id
      * @throws \StarDust\Exception\UnknownFieldException    when the filter names a field the model does not have
      * @throws \StarDust\Exception\FieldNotFilterableException when a field is not filterable or not indexed yet
      */
-    public function entryIdSubquery(int $tenantId, int $modelId, ?FilterNode $filter): SqlFragment
-    {
+    public function entryIdSubquery(
+        int $tenantId,
+        int $modelId,
+        ?FilterNode $filter,
+        SubqueryPlan $plan = SubqueryPlan::Optimizer,
+    ): SqlFragment {
         TenantId::assertValid($tenantId);
         $correlationId = UuidV4::generate();
 
@@ -447,14 +457,14 @@ final class StarDust
         // A model being deleted reads as empty everywhere else (ADR 0038), so
         // its fragment matches nothing, and a filter on it is not checked.
         if ($snapshot->isModelDeleting()) {
-            return new SqlFragment('SELECT ' . $this->tables->entryData . '.id FROM ' . $this->tables->entryData . ' WHERE 1 = 0', []);
+            return new SqlFragment('SELECT ' . $plan->hint() . $this->tables->entryData . '.id FROM ' . $this->tables->entryData . ' WHERE 1 = 0', []);
         }
 
         if ($filter !== null) {
             $filter = $this->preFlight()->validate($filter, $snapshot, $driver, $tenantId, $correlationId);
         }
 
-        return (new SqlFilterCompiler($this->tables))->compileEntryIdSubquery($filter, $tenantId, $modelId, $snapshot);
+        return (new SqlFilterCompiler($this->tables))->compileEntryIdSubquery($filter, $tenantId, $modelId, $snapshot, $plan);
     }
 
     /**
