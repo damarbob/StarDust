@@ -22,8 +22,10 @@ use StarDust\Compaction\CompactionPlan;
 use StarDust\Compaction\CompactionRepository;
 use StarDust\Compaction\CompactionService;
 use StarDust\Exception\CompactionCapacityException;
+use StarDust\Exception\WatcherSingletonViolationException;
 use StarDust\Daemon\FlagFileShutdownSignal;
 use StarDust\Daemon\LockNamespace;
+use StarDust\Daemon\PidFileGuard;
 use StarDust\Daemon\PollLoop;
 use StarDust\Daemon\ShutdownSignal;
 use StarDust\Daemon\ShutdownYield;
@@ -124,6 +126,9 @@ use StarDust\Write\TenantId;
 final class StarDust
 {
     public const VERSION = '0.3.0-alpha.2';
+
+    /** The persistent daemons {@see runDaemon()} can start, by name. */
+    public const DAEMONS = ['watcher', 'reconciler', 'liberator', 'chronicler'];
 
     private ?EntryWriter $entryWriter = null;
     private ?EntryDeleter $entryDeleter = null;
@@ -991,7 +996,7 @@ final class StarDust
      * cooperative-yield signal, so a mid-export shutdown request lands
      * the job back on `pending` with its resume anchor intact at the
      * next chunk boundary instead of blocking until the job finishes.
-     * `bin/stardust chronicler` passes the SAME {@see ShutdownSignal}
+     * {@see runDaemon()} passes the SAME {@see ShutdownSignal}
      * instance here and to `pollLoop()->run()` — sharing matters
      * because `shutdownSignal()` mints a fresh composite per call.
      * `null` (the default) preserves Phase 7 behaviour unchanged; this
@@ -1145,6 +1150,66 @@ final class StarDust
         );
 
         return $this->combinedTick()->run($budget, $advisories, $exports);
+    }
+
+    /**
+     * Runs one persistent daemon by name until it is asked to shut down
+     * (ADR 0061). This is the wiring `bin/stardust watcher`,
+     * `reconciler`, `liberator` and `chronicler` use, made public so a
+     * framework adapter can start a daemon from its own console without
+     * rebuilding the guard and the loop.
+     *
+     * The Watcher takes its pid-file lock first and throws
+     * {@see WatcherSingletonViolationException} when another process
+     * holds it. The other three are multi-worker and take no lock. Each
+     * daemon polls at its own configured interval, and the Chronicler
+     * gets the same shutdown signal as its cooperative-yield signal, so
+     * a shutdown request lands at the next chunk boundary of an export.
+     *
+     * `$shutdown` defaults to {@see shutdownSignal()} for the daemon's
+     * name. The method returns once the signal is requested, and an
+     * exception from a tick ends the loop and propagates.
+     *
+     * @param value-of<self::DAEMONS> $daemonName
+     *
+     * @throws \InvalidArgumentException          when the name is not one of {@see self::DAEMONS}
+     * @throws WatcherSingletonViolationException when the Watcher's pid file is already locked
+     */
+    public function runDaemon(string $daemonName, ?ShutdownSignal $shutdown = null): void
+    {
+        if (! in_array($daemonName, self::DAEMONS, true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Unknown daemon "%s". The daemons are %s.',
+                $daemonName,
+                implode(', ', self::DAEMONS),
+            ));
+        }
+
+        $shutdown ??= $this->shutdownSignal($daemonName);
+
+        if ($daemonName === 'watcher') {
+            $guard = PidFileGuard::acquire($this->config->pidFileDir, $this->tables->daemon('watcher'));
+
+            try {
+                $this->pollLoop()->run($this->watcher(), $shutdown, $this->config->watcherPollIntervalSeconds);
+            } finally {
+                $guard->release();
+            }
+
+            return;
+        }
+
+        match ($daemonName) {
+            // The Reconciler ticks continuously and sleeps on its own
+            // capacity wait when both work sources are idle.
+            'reconciler' => $this->pollLoop()->run($this->reconciler(), $shutdown, 0),
+            'liberator' => $this->pollLoop()->run($this->liberator(), $shutdown, $this->config->liberatorIdleIntervalSeconds),
+            'chronicler' => $this->pollLoop()->run(
+                $this->chronicler($shutdown),
+                $shutdown,
+                $this->config->chroniclerIdleIntervalSeconds,
+            ),
+        };
     }
 
     /**
