@@ -36,8 +36,9 @@ enum SubqueryPlan
      * milliseconds slower for a selective filter, and slower still when the
      * host query has to read all its rows anyway.
      *
-     * The hint is a MySQL comment, so a server that does not know it reads the
-     * subquery as if there were no hint.
+     * The hint is MySQL only. MariaDB 10.11 reads it as a plain comment and
+     * plans the subquery exactly as under {@see self::Optimizer}, with the same
+     * rows and the same cost, so on MariaDB this case has no effect.
      */
     case HostDrives;
 
