@@ -211,20 +211,10 @@ switch ($command) {
         try {
             $pdo = $buildPdo();
             $stardust = new \StarDust\StarDust(new \StarDust\Config\Config(pdo: $pdo, tablePrefix: $readTablePrefix()));
-            $guard = \StarDust\Daemon\PidFileGuard::acquire(
-                $stardust->config()->pidFileDir,
-                (new \StarDust\Support\TableNames($stardust->config()->tablePrefix))->daemon('watcher'),
-            );
-            try {
-                $stardust->pollLoop()->run(
-                    $stardust->watcher(),
-                    $stardust->shutdownSignal('watcher'),
-                    $stardust->config()->watcherPollIntervalSeconds,
-                );
-                exit(0);
-            } finally {
-                $guard->release();
-            }
+            // runDaemon() takes the Watcher's pid-file lock itself and
+            // releases it when the loop returns.
+            $stardust->runDaemon('watcher');
+            exit(0);
         } catch (\StarDust\Exception\WatcherSingletonViolationException $e) {
             fwrite(STDERR, "stardust: " . $e->getMessage() . "\n");
             exit(2);
@@ -238,14 +228,10 @@ switch ($command) {
             $pdo = $buildPdo();
             $stardust = new \StarDust\StarDust(new \StarDust\Config\Config(pdo: $pdo, tablePrefix: $readTablePrefix()));
             // Reconciler is multi-worker safe (SKIP LOCKED + atomic
-            // claim UPDATE), so it needs no PID guard. Tick the loop continuously
-            // (intervalSeconds = 0); the daemon itself sleeps via
+            // claim UPDATE), so it needs no PID guard. runDaemon() ticks
+            // it continuously; the daemon itself sleeps via
             // capacity_wait when both work sources are idle.
-            $stardust->pollLoop()->run(
-                $stardust->reconciler(),
-                $stardust->shutdownSignal('reconciler'),
-                0,
-            );
+            $stardust->runDaemon('reconciler');
             exit(0);
         } catch (\Throwable $e) {
             fwrite(STDERR, "stardust: reconciler failed: " . $e->getMessage() . "\n");
@@ -258,13 +244,9 @@ switch ($command) {
             $stardust = new \StarDust\StarDust(new \StarDust\Config\Config(pdo: $pdo, tablePrefix: $readTablePrefix()));
             // Liberator is multi-worker safe since ADR 0049
             // (page-table-granularity GET_LOCK exclusion via
-            // SweepPageLock), so it needs no PID guard. Tick the loop continuously
-            // at the configured idle interval, same as before.
-            $stardust->pollLoop()->run(
-                $stardust->liberator(),
-                $stardust->shutdownSignal('liberator'),
-                $stardust->config()->liberatorIdleIntervalSeconds,
-            );
+            // SweepPageLock), so it needs no PID guard. runDaemon() ticks
+            // it at the configured idle interval, same as before.
+            $stardust->runDaemon('liberator');
             exit(0);
         } catch (\Throwable $e) {
             fwrite(STDERR, "stardust: liberator failed: " . $e->getMessage() . "\n");
@@ -286,19 +268,12 @@ switch ($command) {
             // The poll interval is the idle interval; per-job work
             // runs synchronously inside one tick.
             //
-            // ADR 0050: the SAME shutdown signal instance is passed to
-            // both chronicler() (wrapped as its cooperative-yield
-            // signal, so a shutdown request lands mid-export at the
-            // next chunk boundary rather than blocking until the job
-            // finishes) and pollLoop()->run(). shutdownSignal() mints
-            // a fresh composite per call, so building it once here is
-            // load-bearing, not tidiness.
-            $shutdown = $stardust->shutdownSignal('chronicler');
-            $stardust->pollLoop()->run(
-                $stardust->chronicler($shutdown),
-                $shutdown,
-                $stardust->config()->chroniclerIdleIntervalSeconds,
-            );
+            // ADR 0050: runDaemon() passes the SAME shutdown signal
+            // instance to both chronicler() (wrapped as its
+            // cooperative-yield signal, so a shutdown request lands
+            // mid-export at the next chunk boundary rather than
+            // blocking until the job finishes) and the poll loop.
+            $stardust->runDaemon('chronicler');
             exit(0);
         } catch (\Throwable $e) {
             fwrite(STDERR, "stardust: chronicler failed: " . $e->getMessage() . "\n");
