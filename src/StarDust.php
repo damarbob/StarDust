@@ -34,6 +34,7 @@ use StarDust\Export\ExportJob;
 use StarDust\Export\ExportJobId;
 use StarDust\Export\ExportJobRequest;
 use StarDust\Export\ExportJobSubmitter;
+use StarDust\Filter\Ast\FilterNode;
 use StarDust\Liberator\Liberator;
 use StarDust\Liberator\SlotSweeper;
 use StarDust\Liberator\SweepPageLock;
@@ -74,6 +75,8 @@ use StarDust\Schema\SchemaBuilder;
 use StarDust\Schema\SchemaReader;
 use StarDust\Search\EntrySearchInterface;
 use StarDust\Search\Mysql\MysqlNativeDriver;
+use StarDust\Search\Mysql\SqlFilterCompiler;
+use StarDust\Search\Mysql\SqlFragment;
 use StarDust\Search\PreFlight\CapabilityChecker;
 use StarDust\Search\PreFlight\FieldRefResolver;
 use StarDust\Search\PreFlight\PreFlightPipeline;
@@ -106,6 +109,7 @@ use StarDust\Write\EntryWriter;
 use StarDust\Write\ImportJob;
 use StarDust\Write\ImportJobId;
 use StarDust\Support\TableNames;
+use StarDust\Support\UuidV4;
 use StarDust\Write\SlotRowUpserter;
 use StarDust\Write\TenantId;
 
@@ -126,6 +130,8 @@ final class StarDust
     private ?BulkIngestor $bulkIngestor = null;
     private ?BulkIngestSubmitter $bulkSubmitter = null;
     private ?SearchService $searchService = null;
+    private ?PreFlightPipeline $preFlight = null;
+    private ?MysqlNativeDriver $nativeSearchDriver = null;
     private ?EntryBatchReader $entryBatchReader = null;
     private ?EntrySearchInterface $resolvedSearchDriver = null;
     private ?SchemaVersionCache $schemaVersionCache = null;
@@ -401,6 +407,49 @@ final class StarDust
     {
         TenantId::assertValid($request->tenantId);
         return $this->searchService()->execute($request);
+    }
+
+    /**
+     * SQL that selects the ids of the entries a filter matches, for a host
+     * query to place inside its own `WHERE ... IN (...)` (ADR 0062).
+     *
+     * The filter goes through the same pre-flight as {@see self::search()}, so a
+     * filter on an unknown, non-filterable or not yet indexed field throws the
+     * same exception before any SQL is built. The fragment has no order and no
+     * limit, so the host query owns its cost, and it stays outside the bounded
+     * read of ADR 0005.
+     *
+     * The fragment names StarDust's tables, so the host query has to run on a
+     * connection to the same database. It begins with a check against the
+     * schema version it was compiled at, and once the registry changes it
+     * matches nothing. Compile one for each query rather than keeping one.
+     *
+     * The subquery always reads the MySQL slot pages, so it is checked against
+     * the built-in driver even when {@see Config::$searchDriver} names another.
+     *
+     * @throws \StarDust\Exception\InvalidTenantIdException when `$tenantId` is not a positive id
+     * @throws \StarDust\Exception\UnknownFieldException    when the filter names a field the model does not have
+     * @throws \StarDust\Exception\FieldNotFilterableException when a field is not filterable or not indexed yet
+     */
+    public function entryIdSubquery(int $tenantId, int $modelId, ?FilterNode $filter): SqlFragment
+    {
+        TenantId::assertValid($tenantId);
+        $correlationId = UuidV4::generate();
+
+        $snapshot = $this->schemaVersionCache()->snapshotForModel($modelId, $tenantId, $correlationId);
+        $driver = $this->nativeSearchDriver()->withVerifiedSnapshot($snapshot);
+
+        // A model being deleted reads as empty everywhere else (ADR 0038), so
+        // its fragment matches nothing, and a filter on it is not checked.
+        if ($snapshot->isModelDeleting()) {
+            return new SqlFragment('SELECT ' . $this->tables->entryData . '.id FROM ' . $this->tables->entryData . ' WHERE 1 = 0', []);
+        }
+
+        if ($filter !== null) {
+            $filter = $this->preFlight()->validate($filter, $snapshot, $driver, $tenantId, $correlationId);
+        }
+
+        return (new SqlFilterCompiler($this->tables))->compileEntryIdSubquery($filter, $tenantId, $modelId, $snapshot);
     }
 
     /**
@@ -1186,14 +1235,39 @@ final class StarDust
         return $this->searchService ??= new SearchService(
             driver:    $this->searchDriver(),
             cache:     $this->schemaVersionCache(),
-            preFlight: new PreFlightPipeline(
-                fieldRefResolver:   new FieldRefResolver($this->config->logger),
-                capabilityChecker:  new CapabilityChecker($this->config->logger),
-                valueTypeValidator: new ValueTypeValidator($this->config->logger, $this->config->queryFilterLimits),
-                sortValidator:      new SortValidator($this->config->logger),
-            ),
+            preFlight: $this->preFlight(),
             logger:    $this->config->logger,
             clock:     $this->config->clock,
+        );
+    }
+
+    private function preFlight(): PreFlightPipeline
+    {
+        return $this->preFlight ??= new PreFlightPipeline(
+            fieldRefResolver:   new FieldRefResolver($this->config->logger),
+            capabilityChecker:  new CapabilityChecker($this->config->logger),
+            valueTypeValidator: new ValueTypeValidator($this->config->logger, $this->config->queryFilterLimits),
+            sortValidator:      new SortValidator($this->config->logger),
+        );
+    }
+
+    /**
+     * The built-in driver, whatever {@see Config::$searchDriver} says, for the
+     * entry id subquery, which reads the MySQL slot pages directly.
+     */
+    private function nativeSearchDriver(): MysqlNativeDriver
+    {
+        $driver = $this->searchDriver();
+        if ($driver instanceof MysqlNativeDriver) {
+            return $driver;
+        }
+
+        return $this->nativeSearchDriver ??= new MysqlNativeDriver(
+            pdo:    $this->config->pdo,
+            logger: $this->config->logger,
+            cache:  $this->schemaVersionCache(),
+            engine: $this->serverEngine(),
+            tables: $this->tables,
         );
     }
 
