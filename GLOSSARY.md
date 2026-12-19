@@ -104,6 +104,12 @@ One record of a [model](#model), belonging to one [tenant](#tenant). Physically 
 
 **See also:** [Model](#model), [Payload](#payload).
 
+### Entry id subquery
+
+SQL that selects the ids of the [entries](#entry) a filter matches, for your own query to place inside its `WHERE ... IN (...)`. It lets an application that keeps its own table of entry ids, such as a `products` table pointing at StarDust entries, filter its rows by StarDust fields while its own query decides the order and the page size. The filter is checked like any other, so a filter on a field that is not [indexed](#indexed) is rejected before any SQL is built. The fragment carries the [schema version](#schema-version) it was built at and matches nothing once the registry changes, so you compile a fresh one for each query. It always reads the built-in slots, never a custom [search driver](#search-driver).
+
+**See also:** [Filter tree](#filter-tree), [Schema version](#schema-version).
+
 ### Exhaustion fallback
 
 What happens when you write a filterable field and no [slot](#slot) capacity is available: the value still lands in the JSON [payload](#payload), the entry is queued for later mirroring, and the write succeeds. The design choice here is that **writes never fail or block for lack of index capacity** — they degrade to unindexed until the [Watcher](#watcher) provisions a page and the [Reconciler](#reconciler) catches up. The cost is that the affected entries are temporarily invisible to filters on that field.
