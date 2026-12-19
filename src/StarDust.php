@@ -1170,7 +1170,10 @@ final class StarDust
      * name. The method returns once the signal is requested, and an
      * exception from a tick ends the loop and propagates.
      *
-     * @param value-of<self::DAEMONS> $daemonName
+     * `$daemonName` is a plain `string` because this is where the name is
+     * validated, and a console argument reaches it unchecked.
+     *
+     * @param string $daemonName one of {@see self::DAEMONS}
      *
      * @throws \InvalidArgumentException          when the name is not one of {@see self::DAEMONS}
      * @throws WatcherSingletonViolationException when the Watcher's pid file is already locked
