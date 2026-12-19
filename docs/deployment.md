@@ -23,6 +23,21 @@ A supported persistent-process deployment target MUST provide all of the followi
 | VPS with systemd / supervisor | Supported — reference deployment. |
 | Containerized (Docker Compose, Kubernetes, ECS) | Supported — recommended for production at scale. |
 
+## Starting a daemon from your own code
+
+`bin/stardust` is one way to start a daemon, and `StarDust::runDaemon()` is the other. It is the method the four daemon commands call, and a framework integration uses it to start a daemon from its own console command without rebuilding the pid file lock and the poll loop.
+
+```php
+// One of StarDust::DAEMONS: 'watcher', 'reconciler', 'liberator' or 'chronicler'.
+$engine->runDaemon('reconciler');
+```
+
+The call runs until the daemon is asked to shut down, then returns. Each daemon polls at its own configured interval. The Watcher takes its pid file lock first and releases it on the way out, and `runDaemon('watcher')` throws `WatcherSingletonViolationException` when another process already holds the lock. The Reconciler, Liberator and Chronicler take no lock, so run as many of them as you want.
+
+By default the method listens for `SIGTERM` and `SIGINT` when `ext-pcntl` is loaded, and for the `.shutdown` flag file described in the [CLI](cli.md) page. To stop it some other way, pass your own `StarDust\Daemon\ShutdownSignal` as the second argument. The Chronicler is given the same signal, so a shutdown request lands at the next chunk boundary of an export and does not wait for the whole job.
+
+A name that is not in `StarDust::DAEMONS` throws `InvalidArgumentException` before anything runs, so a console argument can be passed straight through.
+
 ## Cron-only / shared hosting
 
 **The real exclusion is shell-less and cron-less hosting, not "shared hosting" as a category.** A cPanel-style account with a real MySQL 8 (or MariaDB 10.11+) database and a crontab is a supported target, including async exports with `--exports` (below); the exclusion above only bites a host with none of those. **Shared hosting commonly means MariaDB** — check the version with your host: 10.11 or newer works exactly as described in this section, while anything older than 10.11 is rejected outright at boot regardless of deployment mode.

@@ -115,3 +115,5 @@ mid-export yields at the next chunk boundary rather than blocking
 until the job finishes — see [Async exports](exports.md). Exit codes:
 `0` clean shutdown (including signal-induced), `1` fatal, `2`
 singleton violation or user error.
+
+The four daemon commands start their daemon through `StarDust::runDaemon()`. To start one from your own PHP code instead, see [Starting a daemon from your own code](deployment.md#starting-a-daemon-from-your-own-code).
