@@ -245,6 +245,70 @@ final class SqlFilterCompiler
     }
 
     /**
+     * The entry id subquery of ADR 0062, for a host query to place inside its
+     * own `WHERE ... IN (...)`.
+     *
+     * It is the probe of {@see self::compile()} without the parts that belong
+     * to a page: no cursor, no `ORDER BY`, no `LIMIT` and no driving leaf. The
+     * host query decides the order and the size, and a driving leaf exists only
+     * to stop a sorted read early, which a subquery never does.
+     *
+     * The first predicate compares the live schema version with the one the
+     * snapshot was loaded at. A host that keeps a fragment and runs it after
+     * the registry changed gets no rows instead of rows read from a slot that
+     * now holds another field (ADR 0009). Its placeholder comes first, so its
+     * binding does too.
+     *
+     * The plan's hint, if any, goes right after `SELECT`, where MySQL reads a
+     * hint for the subquery's own query block.
+     *
+     * The caller runs pre-flight first, exactly as for {@see self::compile()}.
+     */
+    public function compileEntryIdSubquery(
+        ?FilterNode $filter,
+        int $tenantId,
+        int $modelId,
+        SnapshotEntry $snapshot,
+        SubqueryPlan $plan = SubqueryPlan::Optimizer,
+    ): SqlFragment {
+        /** @var list<mixed> $filterBindings */
+        $filterBindings = [];
+        $joinsSql    = '';
+        $filterWhere = '';
+
+        if ($this->chooseStrategy($filter) === 'joins') {
+            [$joinsSql, $filterWhere] = $this->compileAsJoins(
+                $this->collectLeaves($filter),
+                $snapshot,
+                $filterBindings,
+            );
+        } else {
+            assert($filter !== null);
+            $filterWhere = $this->compileAsExists($filter, $snapshot, $filterBindings);
+        }
+
+        $whereClauses = [
+            '(SELECT ' . $this->tables->schemaVersion . '.version FROM ' . $this->tables->schemaVersion
+                . ' WHERE ' . $this->tables->schemaVersion . '.id = 1) = ?',
+            $this->tables->entryData . '.tenant_id = ?',
+            $this->tables->entryData . '.model_id = ?',
+            $this->tables->entryData . '.deleted_at IS NULL',
+        ];
+        if ($filterWhere !== '') {
+            $whereClauses[] = $filterWhere;
+        }
+
+        $sql = 'SELECT ' . $plan->hint() . $this->tables->entryData . '.id FROM ' . $this->tables->entryData
+            . ($joinsSql === '' ? '' : ' ' . $joinsSql)
+            . ' WHERE ' . implode(' AND ', $whereClauses);
+
+        return new SqlFragment(
+            sql:      $sql,
+            bindings: [$snapshot->capturedAtVersion, $tenantId, $modelId, ...$filterBindings],
+        );
+    }
+
+    /**
      * Resolves the sort target to an outer-query SQL expression, adding
      * a join when the target lives on an extension page.
      *

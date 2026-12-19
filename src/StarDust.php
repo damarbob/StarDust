@@ -22,8 +22,10 @@ use StarDust\Compaction\CompactionPlan;
 use StarDust\Compaction\CompactionRepository;
 use StarDust\Compaction\CompactionService;
 use StarDust\Exception\CompactionCapacityException;
+use StarDust\Exception\WatcherSingletonViolationException;
 use StarDust\Daemon\FlagFileShutdownSignal;
 use StarDust\Daemon\LockNamespace;
+use StarDust\Daemon\PidFileGuard;
 use StarDust\Daemon\PollLoop;
 use StarDust\Daemon\ShutdownSignal;
 use StarDust\Daemon\ShutdownYield;
@@ -34,6 +36,7 @@ use StarDust\Export\ExportJob;
 use StarDust\Export\ExportJobId;
 use StarDust\Export\ExportJobRequest;
 use StarDust\Export\ExportJobSubmitter;
+use StarDust\Filter\Ast\FilterNode;
 use StarDust\Liberator\Liberator;
 use StarDust\Liberator\SlotSweeper;
 use StarDust\Liberator\SweepPageLock;
@@ -74,6 +77,9 @@ use StarDust\Schema\SchemaBuilder;
 use StarDust\Schema\SchemaReader;
 use StarDust\Search\EntrySearchInterface;
 use StarDust\Search\Mysql\MysqlNativeDriver;
+use StarDust\Search\Mysql\SqlFilterCompiler;
+use StarDust\Search\Mysql\SqlFragment;
+use StarDust\Search\Mysql\SubqueryPlan;
 use StarDust\Search\PreFlight\CapabilityChecker;
 use StarDust\Search\PreFlight\FieldRefResolver;
 use StarDust\Search\PreFlight\PreFlightPipeline;
@@ -106,6 +112,7 @@ use StarDust\Write\EntryWriter;
 use StarDust\Write\ImportJob;
 use StarDust\Write\ImportJobId;
 use StarDust\Support\TableNames;
+use StarDust\Support\UuidV4;
 use StarDust\Write\SlotRowUpserter;
 use StarDust\Write\TenantId;
 
@@ -121,11 +128,16 @@ final class StarDust
 {
     public const VERSION = '0.3.0-alpha.2';
 
+    /** The persistent daemons {@see runDaemon()} can start, by name. */
+    public const DAEMONS = ['watcher', 'reconciler', 'liberator', 'chronicler'];
+
     private ?EntryWriter $entryWriter = null;
     private ?EntryDeleter $entryDeleter = null;
     private ?BulkIngestor $bulkIngestor = null;
     private ?BulkIngestSubmitter $bulkSubmitter = null;
     private ?SearchService $searchService = null;
+    private ?PreFlightPipeline $preFlight = null;
+    private ?MysqlNativeDriver $nativeSearchDriver = null;
     private ?EntryBatchReader $entryBatchReader = null;
     private ?EntrySearchInterface $resolvedSearchDriver = null;
     private ?SchemaVersionCache $schemaVersionCache = null;
@@ -401,6 +413,58 @@ final class StarDust
     {
         TenantId::assertValid($request->tenantId);
         return $this->searchService()->execute($request);
+    }
+
+    /**
+     * SQL that selects the ids of the entries a filter matches, for a host
+     * query to place inside its own `WHERE ... IN (...)` (ADR 0062).
+     *
+     * The filter goes through the same pre-flight as {@see self::search()}, so a
+     * filter on an unknown, non-filterable or not yet indexed field throws the
+     * same exception before any SQL is built. The fragment has no order and no
+     * limit, so the host query owns its cost, and it stays outside the bounded
+     * read of ADR 0005.
+     *
+     * The fragment names StarDust's tables, so the host query has to run on a
+     * connection to the same database. It begins with a check against the
+     * schema version it was compiled at, and once the registry changes it
+     * matches nothing. Compile one for each query rather than keeping one.
+     *
+     * The subquery always reads the MySQL slot pages, so it is checked against
+     * the built-in driver even when {@see Config::$searchDriver} names another.
+     *
+     * `$plan` says how MySQL should run the subquery. The default leaves it to
+     * the optimiser, which suits a selective filter. {@see SubqueryPlan::HostDrives}
+     * suits a filter that matches most entries, in a host query with an
+     * indexed order and a `LIMIT`.
+     *
+     * @throws \StarDust\Exception\InvalidTenantIdException when `$tenantId` is not a positive id
+     * @throws \StarDust\Exception\UnknownFieldException    when the filter names a field the model does not have
+     * @throws \StarDust\Exception\FieldNotFilterableException when a field is not filterable or not indexed yet
+     */
+    public function entryIdSubquery(
+        int $tenantId,
+        int $modelId,
+        ?FilterNode $filter,
+        SubqueryPlan $plan = SubqueryPlan::Optimizer,
+    ): SqlFragment {
+        TenantId::assertValid($tenantId);
+        $correlationId = UuidV4::generate();
+
+        $snapshot = $this->schemaVersionCache()->snapshotForModel($modelId, $tenantId, $correlationId);
+        $driver = $this->nativeSearchDriver()->withVerifiedSnapshot($snapshot);
+
+        // A model being deleted reads as empty everywhere else (ADR 0038), so
+        // its fragment matches nothing, and a filter on it is not checked.
+        if ($snapshot->isModelDeleting()) {
+            return new SqlFragment('SELECT ' . $plan->hint() . $this->tables->entryData . '.id FROM ' . $this->tables->entryData . ' WHERE 1 = 0', []);
+        }
+
+        if ($filter !== null) {
+            $filter = $this->preFlight()->validate($filter, $snapshot, $driver, $tenantId, $correlationId);
+        }
+
+        return (new SqlFilterCompiler($this->tables))->compileEntryIdSubquery($filter, $tenantId, $modelId, $snapshot, $plan);
     }
 
     /**
@@ -942,7 +1006,7 @@ final class StarDust
      * cooperative-yield signal, so a mid-export shutdown request lands
      * the job back on `pending` with its resume anchor intact at the
      * next chunk boundary instead of blocking until the job finishes.
-     * `bin/stardust chronicler` passes the SAME {@see ShutdownSignal}
+     * {@see runDaemon()} passes the SAME {@see ShutdownSignal}
      * instance here and to `pollLoop()->run()` — sharing matters
      * because `shutdownSignal()` mints a fresh composite per call.
      * `null` (the default) preserves Phase 7 behaviour unchanged; this
@@ -1099,6 +1163,69 @@ final class StarDust
     }
 
     /**
+     * Runs one persistent daemon by name until it is asked to shut down
+     * (ADR 0061). This is the wiring `bin/stardust watcher`,
+     * `reconciler`, `liberator` and `chronicler` use, made public so a
+     * framework adapter can start a daemon from its own console without
+     * rebuilding the guard and the loop.
+     *
+     * The Watcher takes its pid-file lock first and throws
+     * {@see WatcherSingletonViolationException} when another process
+     * holds it. The other three are multi-worker and take no lock. Each
+     * daemon polls at its own configured interval, and the Chronicler
+     * gets the same shutdown signal as its cooperative-yield signal, so
+     * a shutdown request lands at the next chunk boundary of an export.
+     *
+     * `$shutdown` defaults to {@see shutdownSignal()} for the daemon's
+     * name. The method returns once the signal is requested, and an
+     * exception from a tick ends the loop and propagates.
+     *
+     * `$daemonName` is a plain `string` because this is where the name is
+     * validated, and a console argument reaches it unchecked.
+     *
+     * @param string $daemonName one of {@see self::DAEMONS}
+     *
+     * @throws \InvalidArgumentException          when the name is not one of {@see self::DAEMONS}
+     * @throws WatcherSingletonViolationException when the Watcher's pid file is already locked
+     */
+    public function runDaemon(string $daemonName, ?ShutdownSignal $shutdown = null): void
+    {
+        if (! in_array($daemonName, self::DAEMONS, true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Unknown daemon "%s". The daemons are %s.',
+                $daemonName,
+                implode(', ', self::DAEMONS),
+            ));
+        }
+
+        $shutdown ??= $this->shutdownSignal($daemonName);
+
+        if ($daemonName === 'watcher') {
+            $guard = PidFileGuard::acquire($this->config->pidFileDir, $this->tables->daemon('watcher'));
+
+            try {
+                $this->pollLoop()->run($this->watcher(), $shutdown, $this->config->watcherPollIntervalSeconds);
+            } finally {
+                $guard->release();
+            }
+
+            return;
+        }
+
+        match ($daemonName) {
+            // The Reconciler ticks continuously and sleeps on its own
+            // capacity wait when both work sources are idle.
+            'reconciler' => $this->pollLoop()->run($this->reconciler(), $shutdown, 0),
+            'liberator' => $this->pollLoop()->run($this->liberator(), $shutdown, $this->config->liberatorIdleIntervalSeconds),
+            'chronicler' => $this->pollLoop()->run(
+                $this->chronicler($shutdown),
+                $shutdown,
+                $this->config->chroniclerIdleIntervalSeconds,
+            ),
+        };
+    }
+
+    /**
      * Phase 5 operator-initiated DLQ replay. The CLI invokes
      * `replayById()` or `replayByReason()` from
      * `bin/stardust reconciler:dlq:replay`.
@@ -1186,14 +1313,39 @@ final class StarDust
         return $this->searchService ??= new SearchService(
             driver:    $this->searchDriver(),
             cache:     $this->schemaVersionCache(),
-            preFlight: new PreFlightPipeline(
-                fieldRefResolver:   new FieldRefResolver($this->config->logger),
-                capabilityChecker:  new CapabilityChecker($this->config->logger),
-                valueTypeValidator: new ValueTypeValidator($this->config->logger, $this->config->queryFilterLimits),
-                sortValidator:      new SortValidator($this->config->logger),
-            ),
+            preFlight: $this->preFlight(),
             logger:    $this->config->logger,
             clock:     $this->config->clock,
+        );
+    }
+
+    private function preFlight(): PreFlightPipeline
+    {
+        return $this->preFlight ??= new PreFlightPipeline(
+            fieldRefResolver:   new FieldRefResolver($this->config->logger),
+            capabilityChecker:  new CapabilityChecker($this->config->logger),
+            valueTypeValidator: new ValueTypeValidator($this->config->logger, $this->config->queryFilterLimits),
+            sortValidator:      new SortValidator($this->config->logger),
+        );
+    }
+
+    /**
+     * The built-in driver, whatever {@see Config::$searchDriver} says, for the
+     * entry id subquery, which reads the MySQL slot pages directly.
+     */
+    private function nativeSearchDriver(): MysqlNativeDriver
+    {
+        $driver = $this->searchDriver();
+        if ($driver instanceof MysqlNativeDriver) {
+            return $driver;
+        }
+
+        return $this->nativeSearchDriver ??= new MysqlNativeDriver(
+            pdo:    $this->config->pdo,
+            logger: $this->config->logger,
+            cache:  $this->schemaVersionCache(),
+            engine: $this->serverEngine(),
+            tables: $this->tables,
         );
     }
 
