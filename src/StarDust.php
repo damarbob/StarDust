@@ -126,7 +126,7 @@ use StarDust\Write\TenantId;
  */
 final class StarDust
 {
-    public const VERSION = '0.3.0-alpha.2';
+    public const VERSION = '0.3.0-alpha.3';
 
     /** The persistent daemons {@see runDaemon()} can start, by name. */
     public const DAEMONS = ['watcher', 'reconciler', 'liberator', 'chronicler'];
