@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0-alpha.3] - 2026-12-20
+
+This release adds a way to read many entries by id in one statement, a table prefix for sharing a database, a SQL fragment your own queries can filter on, and a function that starts one daemon from your own code. It also gives a new filterable field its slot when the field is registered on an empty model, and it tightens how a retype, a promotion and a compaction read stored values, so a value that is not valid is no longer stored as something it was not. It is still an alpha, and the public API may change before 0.3.0.
+
+### Added
+
+- **Reading many entries by id**: `StarDust::getMany(int $tenantId, array $entryIds)` returns the entries for a list of ids in one statement, keyed by entry id. An id that does not exist, belongs to another tenant or is soft-deleted is left out of the result. A call takes at most 1000 ids and raises `TooManyEntryIdsException` beyond that. A custom search driver may implement `BatchPointReadInterface` to answer it in one statement, and one that does not is asked for each id with its own `get()` (1733713, 88af4ad, 8afbad9).
+- **Table prefix**:
+  - `Config::$tablePrefix`, and `STARDUST_TABLE_PREFIX` for the CLI, put a prefix on every table the engine creates, so a database that holds other software or a second StarDust installation can share it. The prefix matches `[a-z][a-z0-9_]{0,15}`, and anything else raises `InvalidArgumentException`.
+  - The prefix also applies to constraint names, the two advisory lock names, and the pid and shutdown file names, so two installations never hold each other up. `lockNamespace()` derives from the database name and the prefix.
+  - The app and every daemon must be given the same prefix. Left unset, nothing changes (06534a9, 7201034, f2a329c, a950d2c, 6c6f26e, 51f6bc6).
+- **Entry id subquery**: `StarDust::entryIdSubquery()` compiles a filter to a `SqlFragment` that selects the ids of the matching entries, for a query of your own to place inside `WHERE ... IN (...)`. It runs the same checks as `search()` and always reads the built-in slot pages, never a custom driver. `SubqueryPlan::HostDrives` adds the MySQL hint `NO_SEMIJOIN()` so a host query can drive from its own table. It has no effect on MariaDB (cff9ed4, 8b068ef, 67a169f).
+- **Starting a daemon from your own code**: `StarDust::runDaemon()` runs one of the names in `StarDust::DAEMONS` until it is asked to shut down. The four `bin/stardust` daemon commands now call it, and a framework integration can call it from its own console command. The Watcher still takes its pid file lock and raises `WatcherSingletonViolationException` when another process holds it (242186e, 25022b1, 2e8eca1).
+- **Slot at registration**: `Config::$reserveSlotAtRegistration`, on by default, gives a new filterable field on a model with no entries its indexed slot in the same transaction that registers the field, when a free indexed slot exists. Without one, the field registers as before and takes its slot at its first write (d36b01e, 1b63da6).
+
+### Changed
+
+- **Writes and filters on dates**:
+  - A write that sends a date that does not exist, such as `2026-02-31`, to a filterable `datetime` field now raises `UncoercibleSlotValueException`. The earlier code stored the date moved forward, here March 3. In `bulkWrite()` the whole chunk, 500 entries by default, rolls back.
+  - A filter bound that is a date that does not exist is rejected with `value_type_mismatch`, where it used to search for the date moved forward (563b427).
+- **Capacity reads**: The Watcher's free-slot count and the capacity report read which slots are indexed once from the data dictionary, in place of one lookup per slot row. The difference shows on installations with many pages (749bad1, b633646).
+- **Compaction on dirty datetime data**: A relocation reads a stored `datetime` the way a retype now does. A value outside the accepted shapes, including a nonexistent date that an earlier release accepted and stored moved forward, becomes `NULL` in the new slot with a `coercion_null` event, and the JSON payload keeps the original (d390331).
+
+### Fixed
+
+- **Retype and promotion read stored values by the rules of a write**:
+  - `string` to `datetime` gives `NULL` with the reason `malformed_datetime` for a date that does not exist, an hour of 24 or a second of 60, where it stored a date moved forward (e11db80).
+  - `string` to `datetime` takes only an uppercase `T` and `Z`, as a write does. A space or a lowercase separator gave a value before and now gives `NULL` with `malformed_datetime` (dfaf365).
+  - Promotion of a field that holds datetimes, and `datetime` to `string`, read a stored value as RFC 3339 with an offset or as a naive value meaning UTC. A date with no time, a day-first date and free text give `NULL` with `malformed_datetime`. The row is not found by a filter on the field and its JSON value is kept (d390331).
+  - Every one of these reads at most six fractional digits, the cap a write has. A seventh digit used to be accepted (68a4718).
+- **Retype of numbers**:
+  - `numeric` to `string` writes every digit with no exponent. The earlier code kept about 14 digits, so a value below 1e-14, such as `1.0E-20`, became `"0"` (b2e02a7).
+  - `string` to `int` accepts leading zeros, so `"007"` is 7 and `"-0"` is 0. They were `NULL` with the reason `out_of_range` (11704dc).
+  - A `string` to `int` value that is not an integer literal reports `malformed_number`, where it reported `unparseable`. Anything that groups `coercion_null` events by reason will see the new value (e6d4043).
+
+### Known limitations
+
+- The limits listed for 0.3.0-alpha.2 still apply.
+
 ## [0.3.0-alpha.2] - 2026-10-31
 
 This release makes reads and bulk writes cheaper, indexes text fields through a key computed from the whole value, and lets a field sort choose where entries with no value go. It also fixes a case where a field being promoted could be filtered before its older entries were copied. It is still an alpha, so the public API may change before 0.3.0. Install it with `composer require damarbob/stardust:^0.3@alpha`.
@@ -225,6 +264,7 @@ This is an alpha: the public API may still change before 0.3.0. Install it with 
 
 - Initial release (881b73a)
 
+[0.3.0-alpha.3]: https://github.com/damarbob/StarDust/compare/v0.3.0-alpha.2...v0.3.0-alpha.3
 [0.3.0-alpha.2]: https://github.com/damarbob/StarDust/compare/v0.3.0-alpha.1...v0.3.0-alpha.2
 [0.3.0-alpha.1]: https://github.com/damarbob/StarDust/compare/v0.2.0-alpha.3...v0.3.0-alpha.1
 [0.2.0-alpha.3]: https://github.com/damarbob/StarDust/compare/v0.2.0-alpha.2...v0.2.0-alpha.3
