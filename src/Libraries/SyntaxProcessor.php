@@ -6,6 +6,12 @@ use CodeIgniter\Database\BaseConnection;
 use Config\Database;
 use StarCore\Star\HyperHook;
 
+/**
+ * Runs the data queries written inside a JSON document.
+ *
+ * The document is trusted input. Table names, select lists, conditions and joins
+ * in it become SQL as written, so never pass it content that came from a request.
+ */
 class SyntaxProcessor
 {
     /**

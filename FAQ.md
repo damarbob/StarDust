@@ -83,13 +83,14 @@ $entriesModel->stardust()->likeFields([
 
 ### How do I use the Syntax Processor for dynamic queries?
 
-The `SyntaxProcessor` is designed for scenarios where query logic is passed as JSON, such as from a frontend API or stored configuration. It parses placeholders and executes the query dynamically.
+The `SyntaxProcessor` is designed for queries written as JSON and kept in your own configuration. It parses placeholders and executes the query dynamically.
+
+> ⚠️ **Security:** Table names, select lists, conditions and joins in the JSON become SQL as written. Only pass content that you or your administrators wrote, never content from a request.
 
 **Use cases:**
 
-- API-driven query builders
-- User-configurable reports
-- Dynamic dashboard widgets
+- Reports your administrators define
+- Dashboard widgets
 - Stored query templates
 
 **Example:**
@@ -101,7 +102,7 @@ $processor = new SyntaxProcessor();
 
 // A JSON representation of a database query
 // {{field:price_01}} tells the processor to extract the 'price_01' key from the JSON column
-$jsonRequest = '{
+$jsonQuery = '{
     "type": "data",
     "content": {
         "table": "entries",
@@ -112,7 +113,7 @@ $jsonRequest = '{
     }
 }';
 
-$result = $processor->process($jsonRequest);
+$result = $processor->process($jsonQuery);
 // Returns the result set as a JSON string
 ```
 
@@ -121,7 +122,7 @@ $result = $processor->process($jsonRequest);
 ```php
 // Convenience wrapper
 $processor = syntax_processor();
-$result = $processor->process($jsonRequest);
+$result = $processor->process($jsonQuery);
 ```
 
 ---
