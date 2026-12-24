@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha.4] - 2026-12-24
+
+### Security
+
+- **JSON Search**:
+  - Fixed SQL injection through field names in `EntriesBuilder::likeFields()`, and through field names and values in the deprecated `EntriesModel::whereFields()` (8d98677).
+  - Fixed a `likeFields()` value being read as a query placeholder on CodeIgniter before 4.7, which could change the query (8d98677).
+- **Filtering and Sorting**: Fixed SQL injection through custom filter field names in `EntriesManager`, and through sort keys in `EntriesManager` and `ModelsManager` (f9e2dc6).
+- **Runtime Indexer**: Fixed SQL injection through model field ids in `RuntimeIndexer`, and through column names passed to `removeOrphanedColumns()` (9865954).
+- **Who is affected**: Applications that pass text from a request, or from a user they do not trust, as any of the names, ids or values above. `whereFields()` has had the fault since 0.1.0-alpha.1, `likeFields()` and the runtime indexer since 0.2.0-alpha.1, and filtering and sorting since 0.2.0-alpha.3.
+- **Syntax Processor**: Its behaviour is unchanged. The content it is given becomes SQL as written, so it must come from a trusted source, and the documentation now says so (a3a4cc7).
+
+### Changed
+
+- **Filter and Sort Names**: Refused names that hold two or more colons or a null byte with an `InvalidArgumentException` (f9e2dc6).
+- **Sort Keys**: Treated each sort key as exactly one column, so a key can no longer list several columns or carry its own direction (f9e2dc6).
+- **Dotted Field Ids**: Made newly built virtual columns read the JSON key named by the whole id, so a dot no longer means a nested path. Existing columns are left as they are (9865954).
+
+### Fixed
+
+- **Search Values**: Matched `%`, `_`, `!` and backslashes in `likeFields()` values as ordinary characters. A value holding one did not match before (8d98677).
+- **Field Ids**: Indexed fields whose id holds a space, a quote or a hyphen (9865954).
+
 ## [0.2.0-alpha.3] - 2026-02-22
 
 ### Added
