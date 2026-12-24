@@ -5,6 +5,7 @@ namespace StarDust\Services;
 use StarDust\Models\EntriesModel;
 use StarDust\Models\EntryDataModel;
 use StarDust\Database\EntriesBuilder;
+use StarDust\Database\SqlEscape;
 
 /**
  * Class EntriesManager
@@ -166,7 +167,8 @@ class EntriesManager
                     $builder->orderBy("entries.$field", $direction);
                 } else {
                     // Try entry_data for others (virtual columns)
-                    $builder->orderBy("entry_data.$field", $direction);
+                    $column = $this->entriesModel->db->protectIdentifiers('entry_data', true) . '.' . SqlEscape::column((string) $field);
+                    $builder->orderBy($column, $direction, false);
                 }
             }
         } else {
@@ -224,15 +226,13 @@ class EntriesManager
             foreach ($criteria->customFilters as $filter) {
                 if ($filter instanceof \StarDust\Data\VirtualColumnFilter) {
                     $field = $filter->field;
-                    $value = $filter->value;
-                    $operator = $filter->operator;
 
                     // UX: Auto-append 'v_' if missing.
                     if (!str_starts_with($field, 'v_')) {
                         $field = 'v_' . $field;
                     }
 
-                    $builder->where("$field $operator", $value);
+                    $builder->whereVirtualColumn($filter, $field);
                 }
             }
         }

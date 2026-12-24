@@ -8,6 +8,7 @@ use StarDust\Models\EntryDataModel;
 use StarDust\Models\ModelsModel;
 use StarDust\Models\ModelDataModel;
 use StarDust\Database\ModelsBuilder;
+use StarDust\Database\SqlEscape;
 
 /**
  * Service class for managing Models and their associated data.
@@ -154,7 +155,9 @@ class ModelsManager
                     // model_data has: name, description, fields, etc.
                     // For now, let's assume if it's not a models table column, try model_data
                     // Or check specific allowed fields.
-                    $builder->orderBy("model_data.$field", $direction);
+                    // `model_data` is a join alias, so it takes no table prefix.
+                    $column = $this->modelsModel->db->escapeIdentifiers('model_data') . '.' . SqlEscape::column((string) $field);
+                    $builder->orderBy($column, $direction, false);
                 }
             }
         } else {

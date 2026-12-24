@@ -3,6 +3,7 @@
 namespace StarDust\Database;
 
 use CodeIgniter\Database\BaseBuilder;
+use StarDust\Data\VirtualColumnFilter;
 use StarDust\Database\Traits\LegacyAliasTrait;
 
 /**
@@ -61,30 +62,34 @@ final class EntriesBuilder extends BaseBuilder
      * and is significantly slower than indexed queries. Use only for fields not
      * defined in model_fields or for full-text search requirements.
      * 
+     * A field name may hold any character. A value is matched literally, so `%` and `_`
+     * in it are not wildcards.
+     *
      * @param array $conditions Array of ['field' => 'field_name', 'value' => 'search_term']
      * @return self
+     * @throws \InvalidArgumentException If a field name is not valid UTF-8.
      */
     public function likeFields(array $conditions): self
     {
         $this->groupStart();
 
         foreach ($conditions as $condition) {
-            $conditionField = $condition['field'];
-            $conditionValue = strtolower($condition['value']);
+            // The name is a quoted member of the JSON path, and the path is a string literal of SQL.
+            $member = json_encode((string) $condition['field'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
-            // Escape the field name without adding quotes (for use in JSON path)
-            // Since this is used in a string context within JSON_EXTRACT, we need to escape potential special chars
-            $escapedField = str_replace(['"', '\\'], ['\"', '\\\\'], $conditionField);
+            if ($member === false) {
+                throw new \InvalidArgumentException(lang('StarDust.unsupportedFieldName'));
+            }
 
-            // Escape the LIKE value to prevent special characters from being interpreted
-            $escapedValue = $this->db->escapeLikeString($conditionValue);
+            $path    = SqlEscape::literal($this->db, '$.' . $member);
+            $pattern = SqlEscape::likeContains($this->db, strtolower((string) $condition['value']));
 
             $sql = <<<SQL
                 LOWER(
                     JSON_UNQUOTE(
-                        JSON_EXTRACT(entry_data.fields, '$."{$escapedField}"')
+                        JSON_EXTRACT(entry_data.fields, {$path})
                     )
-                ) LIKE '%{$escapedValue}%'
+                ) LIKE {$pattern}
                 SQL;
 
             $this->where($sql, null, false);
@@ -242,6 +247,29 @@ final class EntriesBuilder extends BaseBuilder
             "editors.{$username} AS edited_by",
             "deleters.{$username} AS deleted_by"
         ]);
+    }
+
+    /**
+     * Filter on a column named by the caller, with a value bound as where() binds it.
+     *
+     * The operator is taken from VirtualColumnFilter, which allows only a fixed list.
+     *
+     * @internal Used by EntriesManager for custom filters.
+     * @throws \InvalidArgumentException If the column name cannot be quoted safely.
+     */
+    public function whereVirtualColumn(VirtualColumnFilter $filter, string $column): self
+    {
+        $sql = SqlEscape::column($column) . ' ';
+
+        if ($filter->value === null && ($filter->operator === '=' || $filter->operator === '!=')) {
+            $sql .= $filter->operator === '=' ? 'IS NULL' : 'IS NOT NULL';
+        } elseif ($this->isSubquery($filter->value)) {
+            $sql .= $filter->operator . ' ' . $this->buildSubquery($filter->value, true);
+        } else {
+            $sql .= $filter->operator . ' :' . $this->setBind('stardust_filter', $filter->value, true) . ':';
+        }
+
+        return $this->where($sql, null, false);
     }
 
     /**

@@ -248,12 +248,14 @@ $entryVersions = $entryDataModel->where('entry_id', $entryId)
 
 ### 7\. Advanced: Dynamic JSON Queries
 
-The `SyntaxProcessor` enables API-driven queries where logic is passed as JSON:
+The `SyntaxProcessor` runs queries written as JSON, such as the ones stored in your own configuration:
 
 ```php
 $processor = syntax_processor();
-$result = $processor->process($jsonRequest);
+$result = $processor->process($jsonQuery);
 ```
+
+> ⚠️ **Security:** The JSON becomes SQL. Only pass content that you or your administrators wrote, never content from a request.
 
 > 💡 See [FAQ - Syntax Processor](FAQ.md#how-do-i-use-the-syntax-processor-for-dynamic-queries) for detailed usage examples.
 

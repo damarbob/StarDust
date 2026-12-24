@@ -7,6 +7,7 @@ use CodeIgniter\Database\BaseBuilder;
 use CodeIgniter\Model;
 use Config\Database;
 use StarDust\Database\EntriesBuilder;
+use StarDust\Database\SqlEscape;
 
 final class EntriesModel extends Model
 {
@@ -178,10 +179,9 @@ final class EntriesModel extends Model
         $builder->groupStart();
 
         foreach ($conditions as $condition) {
-            // Pre-calculate values for the condition.
-            // Ensure the field is properly escaped if coming from user input.
-            $conditionField = $condition['field'];
-            $conditionValue = strtolower($condition['value']);
+            // Both strings go in as escaped literals. `%` and `_` in the value remain wildcards.
+            $conditionField = SqlEscape::literal($this->db, (string) $condition['field']);
+            $conditionValue = SqlEscape::literal($this->db, '%' . strtolower((string) $condition['value']) . '%');
 
             // Construct the SQL condition.
             // This SQL extracts the JSON value from the 'fields' column for the supplied field,
@@ -195,7 +195,7 @@ final class EntriesModel extends Model
                                 '$[',
                                 SUBSTRING_INDEX(
                                     SUBSTRING_INDEX(
-                                        JSON_SEARCH(fields, 'one', '{$conditionField}', NULL, '$[*].id'),
+                                        JSON_SEARCH(fields, 'one', {$conditionField}, NULL, '$[*].id'),
                                         '[',
                                         -1
                                     ),
@@ -206,7 +206,7 @@ final class EntriesModel extends Model
                             )
                         )
                     )
-                ) LIKE '%{$conditionValue}%'
+                ) LIKE {$conditionValue}
                 SQL;
 
             // Append the raw SQL condition.
