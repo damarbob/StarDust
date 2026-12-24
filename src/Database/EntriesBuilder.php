@@ -3,6 +3,7 @@
 namespace StarDust\Database;
 
 use CodeIgniter\Database\BaseBuilder;
+use StarDust\Data\VirtualColumnFilter;
 use StarDust\Database\Traits\LegacyAliasTrait;
 
 /**
@@ -246,6 +247,29 @@ final class EntriesBuilder extends BaseBuilder
             "editors.{$username} AS edited_by",
             "deleters.{$username} AS deleted_by"
         ]);
+    }
+
+    /**
+     * Filter on a column named by the caller, with a value bound as where() binds it.
+     *
+     * The operator is taken from VirtualColumnFilter, which allows only a fixed list.
+     *
+     * @internal Used by EntriesManager for custom filters.
+     * @throws \InvalidArgumentException If the column name cannot be quoted safely.
+     */
+    public function whereVirtualColumn(VirtualColumnFilter $filter, string $column): self
+    {
+        $sql = SqlEscape::column($column) . ' ';
+
+        if ($filter->value === null && ($filter->operator === '=' || $filter->operator === '!=')) {
+            $sql .= $filter->operator === '=' ? 'IS NULL' : 'IS NOT NULL';
+        } elseif ($this->isSubquery($filter->value)) {
+            $sql .= $filter->operator . ' ' . $this->buildSubquery($filter->value, true);
+        } else {
+            $sql .= $filter->operator . ' :' . $this->setBind('stardust_filter', $filter->value, true) . ':';
+        }
+
+        return $this->where($sql, null, false);
     }
 
     /**

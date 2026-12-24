@@ -33,6 +33,30 @@ final class SqlEscape
     }
 
     /**
+     * A quoted column or index name. Any character is allowed inside it.
+     */
+    public static function identifier(string $name): string
+    {
+        return '`' . str_replace('`', '``', $name) . '`';
+    }
+
+    /**
+     * A quoted column name for a query that may also carry bound values.
+     *
+     * A name cannot be split the way a literal can, so one that could hold a placeholder is refused.
+     *
+     * @throws \InvalidArgumentException
+     */
+    public static function column(string $name): string
+    {
+        if (substr_count($name, ':') > 1 || str_contains($name, "\0")) {
+            throw new \InvalidArgumentException(lang('StarDust.unsupportedColumnName'));
+        }
+
+        return self::identifier($name);
+    }
+
+    /**
      * Adjacent literals are joined by MySQL and MariaDB, so `'a:' 'b'` is `a:b`.
      */
     private static function splitColons(string $literal): string
