@@ -2,6 +2,8 @@
 
 namespace StarDust\Libraries;
 
+use StarDust\Database\SqlEscape;
+
 /**
  * Class RuntimeIndexer
  *
@@ -77,8 +79,11 @@ class RuntimeIndexer
             $sqlDef  = $this->getSqlDefinition($type);
             $extract = $this->getExtractionLogic($slug, $type);
 
-            $newColumns[] = "ADD COLUMN IF NOT EXISTS `{$colName}` {$sqlDef} GENERATED ALWAYS AS ({$extract}) VIRTUAL";
-            $newIndexes[] = "ADD INDEX IF NOT EXISTS `idx_{$colName}` (`{$colName}`)";
+            $column = SqlEscape::identifier($colName);
+            $index  = SqlEscape::identifier("idx_{$colName}");
+
+            $newColumns[] = "ADD COLUMN IF NOT EXISTS {$column} {$sqlDef} GENERATED ALWAYS AS ({$extract}) VIRTUAL";
+            $newIndexes[] = "ADD INDEX IF NOT EXISTS {$index} ({$column})";
 
             // Queue for cache update (only if successful)
             $columnsToCache[] = $colName;
@@ -310,11 +315,12 @@ class RuntimeIndexer
                 // Wrapping in transStart/Complete provides a false sense of atomicity.
 
                 // 1. Drop the index first
-                $indexName = "idx_{$colName}";
-                $this->tryExec("DROP INDEX IF EXISTS `{$indexName}` ON `{$this->table}`");
+                $indexName = SqlEscape::identifier("idx_{$colName}");
+                $this->tryExec("DROP INDEX IF EXISTS {$indexName} ON `{$this->table}`");
 
                 // 2. Drop the virtual column
-                $this->tryExec("ALTER TABLE `{$this->table}` DROP COLUMN IF EXISTS `{$colName}`");
+                $column = SqlEscape::identifier($colName);
+                $this->tryExec("ALTER TABLE `{$this->table}` DROP COLUMN IF EXISTS {$column}");
 
                 $results['success'][] = $colName;
                 log_message('info', "RuntimeIndexer removed orphaned column: {$colName}");
@@ -404,8 +410,15 @@ class RuntimeIndexer
      */
     private function getExtractionLogic(string $slug, string $type): string
     {
+        // A plain id keeps the path it has always had. Any other id is a quoted member of the
+        // JSON path, and the path is an escaped SQL literal. MariaDB compares a path with the
+        // stored text, so non-ASCII stays unescaped.
+        $path = preg_match('/\A[A-Za-z0-9_]+\z/', $slug) === 1
+            ? "'$.{$slug}'"
+            : $this->db->escape('$.' . json_encode($slug, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
         // Raw extraction
-        $raw = "JSON_UNQUOTE(JSON_EXTRACT(`fields`, '$.{$slug}'))";
+        $raw = "JSON_UNQUOTE(JSON_EXTRACT(`fields`, {$path}))";
 
         return match ($type) {
             'number', 'range'        => "CAST({$raw} AS DOUBLE)",
@@ -413,38 +426,6 @@ class RuntimeIndexer
             default                  => $raw,
         };
     }
-
-    /**
-     * Executes the DDL commands to create the virtual column and its index.
-     *
-     * Wraps the operation in a transaction (though DDL defines implicit commit in MySQL,
-     * the error handling is still centralized here).
-     *
-     * @param string $colName    The name of the new virtual column.
-     * @param string $sqlDef     The SQL type definition.
-     * @param string $expression The generation expression.
-     * @return void
-     */
-    private function createVirtualColumn($colName, $sqlDef, $expression)
-    {
-        try {
-            // NOTE: DDL statements in MySQL cause implicit commits (both before and after execution).
-            // We do NOT use transactions here.
-
-            // 1. Create the Virtual Column
-            $this->tryExec("ALTER TABLE `{$this->table}` 
-                              ADD COLUMN IF NOT EXISTS `{$colName}` {$sqlDef} 
-                              GENERATED ALWAYS AS ({$expression}) VIRTUAL");
-
-            // 2. Index It
-            // Naming convention: idx_{column_name}
-            $this->tryExec("CREATE INDEX IF NOT EXISTS `idx_{$colName}` ON `{$this->table}`(`{$colName}`)");
-        } catch (\Throwable $e) {
-            // Log failure but do not crash the request
-            log_message('error', "RuntimeIndexer Failed ($colName): " . $e->getMessage());
-        }
-    }
-
 
     /**
      * Executes a query with retry logic for Windows file locking issues.
